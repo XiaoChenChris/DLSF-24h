@@ -28,27 +28,69 @@ if (localStorage.getItem("DLSF_checkupdate") == "true") {
 
 // 心跳包
 
-ws = new WebSocket(`ws://${window.location.host.split(":")[0]}:${parseInt(window.location.host.split(":")[1]) + 1}`)
+let ws = null
+let wsReconnectTimer = null
 
-ws.onopen = () => {
-    console.log('连接到 WebSocket 服务器')
-    document.getElementById("dialog-backend-disconnected").open = false
+function getWebSocketUrl() {
+    const protocol = window.location.protocol === "https:" ? "wss" : "ws"
+    const hostname = window.location.hostname
+    const portNum = window.location.port ? parseInt(window.location.port, 10) : (protocol === "wss" ? 443 : 80)
+    const wsPort = window.location.port ? portNum + 1 : portNum
+    return `${protocol}://${hostname}:${wsPort}`
 }
 
-ws.onclose = () => {
-    console.log('WebSocket 连接关闭，尝试重新连接')
-    document.getElementById("dialog-backend-disconnected").open = true
-    setTimeout(() => {
-        ws = new WebSocket(`ws://${window.location.host.split(":")[0]}:${window.location.host.split(":")[1] + 1}`)
-    }, 1000)
+function scheduleWebSocketReconnect() {
+    if (wsReconnectTimer) {
+        return
+    }
+    wsReconnectTimer = setTimeout(() => {
+        wsReconnectTimer = null
+        connectWebSocket()
+    }, 3000)
 }
 
-ws.onmessage = (event) => {
-    const data = JSON.parse(event.data)
-    if (data.type == "workwechat-verify") {
-        dialogWorkWechatVerifyOpen()
+function connectWebSocket() {
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+        return
+    }
+
+    const socket = new WebSocket(getWebSocketUrl())
+    ws = socket
+
+    socket.onopen = () => {
+        console.log('连接到 WebSocket 服务器')
+        if (wsReconnectTimer) {
+            clearTimeout(wsReconnectTimer)
+            wsReconnectTimer = null
+        }
+        document.getElementById("dialog-backend-disconnected").open = false
+    }
+
+    socket.onclose = () => {
+        console.log('WebSocket 连接关闭，尝试重新连接')
+        document.getElementById("dialog-backend-disconnected").open = true
+        scheduleWebSocketReconnect()
+    }
+
+    socket.onerror = () => {
+        if (socket.readyState !== WebSocket.CLOSED) {
+            socket.close()
+        }
+    }
+
+    socket.onmessage = (event) => {
+        try {
+            const data = JSON.parse(event.data)
+            if (data.type == "workwechat-verify") {
+                dialogWorkWechatVerifyOpen()
+            }
+        } catch (error) {
+            console.warn('WebSocket 消息解析失败', error)
+        }
     }
 }
+
+connectWebSocket()
 
 
 // 通用消息条

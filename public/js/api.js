@@ -1,12 +1,15 @@
 // API
+let lastApiErrorToastTime = 0
+const API_ERROR_TOAST_COOLDOWN = 15000
+
 async function apiPing() {
 
-    const baseURL = "http://" + window.location.host + "/api/dlsf"
+    const baseURL = window.location.origin + "/api/dlsf"
 
     let config = {
         method: "GET",
         url: baseURL + "/ping",
-        timeout: 1000
+        timeout: 2000
     }
 
     return new Promise((resolve, reject) => {
@@ -23,21 +26,20 @@ async function apiPing() {
 }
 
 async function api(target, params) {
-    if (cancelTokens[target + JSON.stringify(params)]) {
-        cancelTokens[target + JSON.stringify(params)]()
+    const requestKey = target + JSON.stringify(params || null)
+    if (cancelTokens[requestKey]) {
+        cancelTokens[requestKey]()
     }
 
     let source = axios.CancelToken.source()
-    cancelTokens[target + JSON.stringify(params)] = source.cancel
-    if (params) {
-        params = { ...params, j: cookie.JSESSIONID, a: cookie.array }
-    } else {
-        params = { j: cookie.JSESSIONID, a: cookie.array }
-    }
+    cancelTokens[requestKey] = source.cancel
+    const queryParams = params
+        ? { ...params, j: cookie.JSESSIONID, a: cookie.array }
+        : { j: cookie.JSESSIONID, a: cookie.array }
 
-    let queryString = params ? Object.keys(params).map(key => key + '=' + encodeURIComponent(params[key])).join('&') : ''
+    let queryString = Object.keys(queryParams).map(key => key + '=' + encodeURIComponent(queryParams[key])).join('&')
 
-    const baseURL = "http://" + window.location.host + "/api"
+    const baseURL = window.location.origin + "/api"
 
     const methodMap = {
         "/studentui/initstudinfo": "GET",
@@ -55,25 +57,34 @@ async function api(target, params) {
     let config = {
         method: methodMap[target],
         url: baseURL + target + "?" + queryString,
+        timeout: target === "/dlsf/loginGetToken" ? 30000 : 20000,
         cancelToken: source.token
     }
 
     return new Promise((resolve, reject) => {
         axios(config)
             .then(function (response) {
-                console.log(response.data)
                 resolve(response.data)
             })
             .catch(function (error) {
-                console.log(error)
-                if (!error.code == "ERR_CANCELED") {
-                    mdui.snackbar({
-                        message: target + " API 请求出现了错误，请报告给开发者",
-                        closeable: true,
-                        placement: "bottom-end"
-                    })
+                console.warn(target, error && error.message ? error.message : error)
+                if (error && error.code !== "ERR_CANCELED") {
+                    const now = Date.now()
+                    if (now - lastApiErrorToastTime >= API_ERROR_TOAST_COOLDOWN) {
+                        lastApiErrorToastTime = now
+                        mdui.snackbar({
+                            message: target + " API 请求出现了错误，请检查网络或后端状态",
+                            closeable: true,
+                            placement: "bottom-end"
+                        })
+                    }
                 }
                 reject(null)
+            })
+            .finally(function () {
+                if (cancelTokens[requestKey] === source.cancel) {
+                    delete cancelTokens[requestKey]
+                }
             })
     })
 

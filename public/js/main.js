@@ -1,19 +1,102 @@
 
 let cancelTokens = {}
 let workers = []
+let startTimeouts = []
 let interval = 3000
 let checkIfFull = true
 let particlesLoaded = false
 let particlesPaused = false
 let studentId
+let wakeLock = null
 
 // 自动重登录相关状态
 let reloginPromise = null          // 单飞（single-flight）：多个 worker 同时发现登录失效时只会真正登录一次
 let sessionProbePromise = null     // 探测 cookie 是否有效时同样做单飞处理
 let lastReloginAttempt = 0         // 上次尝试重新登录的时间戳
 let consecutiveReloginFailures = 0 // 连续登录失败次数
-const RELOGIN_COOLDOWN = 30000     // 两次登录尝试之间的最小间隔，避免频繁登录触发 CAS 风控
-const MAX_RELOGIN_FAILURES = 3     // 连续失败达到该次数后停止自动重登录，改为提醒用户
+let authCredentialsInvalid = false // 仅当账号密码明确错误时停止自动重登录
+const RELOGIN_COOLDOWN = 30000     // 初始重登录冷却时间（30 秒）
+const MAX_RELOGIN_COOLDOWN = 10 * 60 * 1000 // 连续网络/维护失败时最大退避间隔（10 分钟）
+
+// 使用 Blob Web Worker 驱动定时器，降低浏览器切到后台或锁屏时的定时器节流影响
+function createAccurateInterval(callback, ms) {
+    try {
+        const workerCode = `
+            let timer = null;
+            self.onmessage = function(e) {
+                if (e.data && e.data.type === 'start') {
+                    if (timer) clearInterval(timer);
+                    timer = setInterval(() => self.postMessage('tick'), e.data.ms);
+                } else if (e.data && e.data.type === 'stop') {
+                    if (timer) clearInterval(timer);
+                    timer = null;
+                }
+            };
+        `
+        const blob = new Blob([workerCode], { type: 'application/javascript' })
+        const url = URL.createObjectURL(blob)
+        const worker = new Worker(url)
+        worker.onmessage = () => callback()
+        worker.postMessage({ type: 'start', ms: ms })
+        return { type: 'worker', worker: worker, url: url }
+    } catch (error) {
+        console.warn('创建定时 Web Worker 失败，回退到原生 setInterval：', error)
+        return { type: 'native', id: setInterval(callback, ms) }
+    }
+}
+
+function clearAccurateInterval(handle) {
+    if (!handle) {
+        return
+    }
+    if (handle.type === 'worker') {
+        try {
+            handle.worker.postMessage({ type: 'stop' })
+            handle.worker.terminate()
+        } catch (error) {
+            // ignore
+        }
+        if (handle.url) {
+            URL.revokeObjectURL(handle.url)
+        }
+    } else if (handle.type === 'native') {
+        clearInterval(handle.id)
+    }
+}
+
+async function requestWakeLock() {
+    if (!('wakeLock' in navigator) || wakeLock) {
+        return
+    }
+    try {
+        wakeLock = await navigator.wakeLock.request('screen')
+        wakeLock.addEventListener('release', () => {
+            wakeLock = null
+        })
+    } catch (error) {
+        console.warn('Wake Lock 请求未生效：', error && error.message ? error.message : error)
+    }
+}
+
+async function releaseWakeLock() {
+    if (!wakeLock) {
+        return
+    }
+    try {
+        await wakeLock.release()
+    } catch (error) {
+        // ignore
+    } finally {
+        wakeLock = null
+    }
+}
+
+document.addEventListener('visibilitychange', () => {
+    const mainSwitch = document.getElementById('switch-main')
+    if (document.visibilityState === 'visible' && mainSwitch && mainSwitch.checked && workers.length > 0) {
+        requestWakeLock()
+    }
+})
 
 // 导轨
 !(function () {
@@ -134,7 +217,14 @@ async function buttonSaveUser() {
     const password = document.getElementById("input-cookie-password").value
     localStorage.setItem("DLSF_username", username)
     localStorage.setItem("DLSF_password", password)
-    if (await loginUser()) { showMessage("自动登录成功") } else { showMessage("自动登录失败，请检查用户名和密码") }
+    authCredentialsInvalid = false
+    consecutiveReloginFailures = 0
+    const loginResult = await loginUser()
+    if (loginResult.success) {
+        showMessage("自动登录成功")
+    } else {
+        showMessage(loginResult.message || "自动登录失败，请检查用户名和密码")
+    }
 }
 
 // 读取登录用的用户名密码
@@ -151,10 +241,16 @@ async function loginUser() {
     const credentials = getCredentials()
     if (!credentials.username || !credentials.password) {
         console.log("[自动重登录] 用户名或密码为空，跳过登录")
-        return false
+        return { success: false, authError: true, message: "用户名或密码为空" }
     }
 
-    const result = await api("/dlsf/loginGetToken", { username: credentials.username, password: credentials.password })
+    let result
+    try {
+        result = await api("/dlsf/loginGetToken", { username: credentials.username, password: credentials.password })
+    } catch (error) {
+        return { success: false, authError: false, message: "登录请求异常，稍后重试" }
+    }
+
     if (result && result.DLSF_SUCCESS) {
         document.getElementById("input-cookie-JSESSIONID").value = result.JSESSIONID
         document.getElementById("input-cookie-array").value = result.array
@@ -166,10 +262,15 @@ async function loginUser() {
         localStorage.setItem("DLSF_password", credentials.password)
         localStorage.setItem("DLSF_loginTime", String(Date.now()))
         consecutiveReloginFailures = 0
+        authCredentialsInvalid = false
         await checkCookie()
-        return true
+        return { success: true }
     } else {
-        return false
+        return {
+            success: false,
+            authError: !!(result && result.authError),
+            message: result && result.message ? result.message : "自动登录失败"
+        }
     }
 }
 
@@ -214,13 +315,17 @@ function autoRelogin() {
                 return false
             }
 
-            if (consecutiveReloginFailures >= MAX_RELOGIN_FAILURES) {
-                console.log("[自动重登录] 连续登录失败次数过多，已停止自动重登录")
+            if (authCredentialsInvalid) {
+                console.log("[自动重登录] 用户名或密码有误，已停止自动重登录，请在 Auth 面板更新后保存")
                 return false
             }
 
-            if (Date.now() - lastReloginAttempt < RELOGIN_COOLDOWN) {
-                console.log("[自动重登录] 距离上次尝试时间过短，跳过本次重登录")
+            const cooldown = consecutiveReloginFailures === 0
+                ? RELOGIN_COOLDOWN
+                : Math.min(RELOGIN_COOLDOWN * Math.pow(2, consecutiveReloginFailures - 1), MAX_RELOGIN_COOLDOWN)
+
+            if (Date.now() - lastReloginAttempt < cooldown) {
+                console.log(`[自动重登录] 退避冷却中（当前间隔 ${Math.round(cooldown / 1000)} 秒），跳过本次重登录`)
                 return false
             }
 
@@ -232,18 +337,29 @@ function autoRelogin() {
             }
 
             lastReloginAttempt = Date.now()
-            const success = await loginUser()
-            if (success) {
+            const loginResult = await loginUser()
+            if (loginResult.success) {
+                consecutiveReloginFailures = 0
+                authCredentialsInvalid = false
                 console.log("[自动重登录] 重新登录成功")
                 showMessage("登录已失效，已自动重新登录")
-            } else {
-                consecutiveReloginFailures++
-                console.log(`[自动重登录] 重新登录失败（连续 ${consecutiveReloginFailures} 次）`)
-                if (consecutiveReloginFailures >= MAX_RELOGIN_FAILURES) {
-                    showMessage("自动重新登录多次失败，请检查用户名和密码")
-                }
+                return true
             }
-            return success
+
+            if (loginResult.authError) {
+                authCredentialsInvalid = true
+                console.log("[自动重登录] 用户名或密码错误，已停止自动重登录")
+                showMessage(loginResult.message || "用户名或密码错误，已停止自动重登录")
+                return false
+            }
+
+            consecutiveReloginFailures++
+            const nextCooldown = Math.min(
+                RELOGIN_COOLDOWN * Math.pow(2, consecutiveReloginFailures - 1),
+                MAX_RELOGIN_COOLDOWN
+            )
+            console.log(`[自动重登录] 临时失败（连续 ${consecutiveReloginFailures} 次），将在 ${Math.round(nextCooldown / 1000)} 秒后重试`)
+            return false
         } finally {
             reloginPromise = null
         }
@@ -448,9 +564,13 @@ function setWorkerRawText(element, result) {
 function stopWorkerByTarget(target, activeWorker) {
     const workerItem = workers.find(worker => worker.target == target)
     if (workerItem) {
-        clearInterval(workerItem.worker)
+        clearAccurateInterval(workerItem.worker)
     }
-    return activeWorker - 1
+    const remaining = activeWorker - 1
+    if (remaining <= 0) {
+        releaseWakeLock()
+    }
+    return remaining
 }
 
 // 目标课失败后，尽量把原来的课抢回来
@@ -519,18 +639,28 @@ function switchMain() {
     let activeWorker = undefined
     if (s.checked) {
         console.log("Start!")
+        requestWakeLock()
         targetList.forEach((target, i) => {
-            setTimeout(() => {
+            const timeoutId = setTimeout(() => {
+                if (!document.getElementById("switch-main").checked) {
+                    return
+                }
                 // 防止上一次请求还没结束时又发起新请求
                 let busy = false
-                let worker = setInterval(async () => {
-                    if (busy) {
+                let checkCount = 0
+                let worker = createAccurateInterval(async () => {
+                    if (!document.getElementById("switch-main").checked || busy) {
                         return
                     }
                     busy = true
+                    checkCount++
 
                     let w = document.getElementById(`worker-status-${i + 1}`)
                     let r = document.getElementById(`worker-raw-text-${i + 1}`)
+                    let m = document.getElementById(`worker-meta-${i + 1}`)
+                    if (m) {
+                        m.innerHTML = `第 ${checkCount} 次检测 · ${new Date().toLocaleTimeString()}`
+                    }
                     w.children[0].style["background"] = "lightgoldenrodyellow"
                     w.children[1].innerHTML = `正在发送请求`
                     r.style["opacity"] = "0.3"
@@ -676,8 +806,8 @@ function switchMain() {
                     <div style="font-size: x-large;font-weight: bold;">Worker #${i + 1}</div>
                 </div>
 
-                <div style="margin-bottom: 1rem;opacity: 0.75;">@ ${target.id} ${target.name} ${target.teacher}</div>
-
+                <div style="margin-bottom: 0.5rem;opacity: 0.75;">@ ${target.id} ${target.name} ${target.teacher}</div>
+                <div id="worker-meta-${i + 1}" style="margin-bottom: 0.75rem;opacity: 0.5;font-size: small;">等待首次检测...</div>
 
                 <div id="worker-status-${i + 1}" style="display: flex;align-items: center;margin-bottom: 1rem;opacity: 0.75;">
                     <mdui-badge style="background-color: lightgoldenrodyellow;"></mdui-badge>
@@ -694,6 +824,7 @@ function switchMain() {
                 let parentDiv = document.getElementById('container-worker')
                 parentDiv.appendChild(newParagraph)
             }, 50 * i)
+            startTimeouts.push(timeoutId)
         })
         document.getElementById("switch-main-status").children[1].style["background"] = "lightgreen"
         activeWorker = targetList.length
@@ -703,8 +834,13 @@ function switchMain() {
         document.getElementById("switch-lowspeed").disabled = true
     } else {
         console.log("Stop!")
+        releaseWakeLock()
+        startTimeouts.forEach(timeoutId => {
+            clearTimeout(timeoutId)
+        })
+        startTimeouts = []
         workers.forEach(worker => {
-            clearInterval(worker.worker)
+            clearAccurateInterval(worker.worker)
         })
         workers = []
         let parentDiv = document.getElementById('container-worker')
