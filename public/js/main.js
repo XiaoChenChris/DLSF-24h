@@ -1,102 +1,12 @@
 
 let cancelTokens = {}
-let workers = []
-let startTimeouts = []
 let interval = 3000
 let checkIfFull = true
 let particlesLoaded = false
 let particlesPaused = false
 let studentId
-let wakeLock = null
-
-// 自动重登录相关状态
-let reloginPromise = null          // 单飞（single-flight）：多个 worker 同时发现登录失效时只会真正登录一次
-let sessionProbePromise = null     // 探测 cookie 是否有效时同样做单飞处理
-let lastReloginAttempt = 0         // 上次尝试重新登录的时间戳
-let consecutiveReloginFailures = 0 // 连续登录失败次数
-let authCredentialsInvalid = false // 仅当账号密码明确错误时停止自动重登录
-const RELOGIN_COOLDOWN = 30000     // 初始重登录冷却时间（30 秒）
-const MAX_RELOGIN_COOLDOWN = 10 * 60 * 1000 // 连续网络/维护失败时最大退避间隔（10 分钟）
-
-// 使用 Blob Web Worker 驱动定时器，降低浏览器切到后台或锁屏时的定时器节流影响
-function createAccurateInterval(callback, ms) {
-    try {
-        const workerCode = `
-            let timer = null;
-            self.onmessage = function(e) {
-                if (e.data && e.data.type === 'start') {
-                    if (timer) clearInterval(timer);
-                    timer = setInterval(() => self.postMessage('tick'), e.data.ms);
-                } else if (e.data && e.data.type === 'stop') {
-                    if (timer) clearInterval(timer);
-                    timer = null;
-                }
-            };
-        `
-        const blob = new Blob([workerCode], { type: 'application/javascript' })
-        const url = URL.createObjectURL(blob)
-        const worker = new Worker(url)
-        worker.onmessage = () => callback()
-        worker.postMessage({ type: 'start', ms: ms })
-        return { type: 'worker', worker: worker, url: url }
-    } catch (error) {
-        console.warn('创建定时 Web Worker 失败，回退到原生 setInterval：', error)
-        return { type: 'native', id: setInterval(callback, ms) }
-    }
-}
-
-function clearAccurateInterval(handle) {
-    if (!handle) {
-        return
-    }
-    if (handle.type === 'worker') {
-        try {
-            handle.worker.postMessage({ type: 'stop' })
-            handle.worker.terminate()
-        } catch (error) {
-            // ignore
-        }
-        if (handle.url) {
-            URL.revokeObjectURL(handle.url)
-        }
-    } else if (handle.type === 'native') {
-        clearInterval(handle.id)
-    }
-}
-
-async function requestWakeLock() {
-    if (!('wakeLock' in navigator) || wakeLock) {
-        return
-    }
-    try {
-        wakeLock = await navigator.wakeLock.request('screen')
-        wakeLock.addEventListener('release', () => {
-            wakeLock = null
-        })
-    } catch (error) {
-        console.warn('Wake Lock 请求未生效：', error && error.message ? error.message : error)
-    }
-}
-
-async function releaseWakeLock() {
-    if (!wakeLock) {
-        return
-    }
-    try {
-        await wakeLock.release()
-    } catch (error) {
-        // ignore
-    } finally {
-        wakeLock = null
-    }
-}
-
-document.addEventListener('visibilitychange', () => {
-    const mainSwitch = document.getElementById('switch-main')
-    if (document.visibilityState === 'visible' && mainSwitch && mainSwitch.checked && workers.length > 0) {
-        requestWakeLock()
-    }
-})
+let isBackendRunning = false
+let lastBackendCookieKey = ""
 
 // 导轨
 !(function () {
@@ -153,6 +63,17 @@ var cookie = JSON.parse(localStorage.getItem("DLSF_cookie")) || {}
 var targetList = JSON.parse(localStorage.getItem("DLSF_target")) || []
 
 
+async function syncConfigToBackend(patch) {
+    try {
+        const result = await api("/dlsf/runner/config", patch)
+        if (result && result.state) {
+            renderBackendRunnerState(result.state)
+        }
+    } catch (error) {
+        console.warn("同步配置到后端失败：", error)
+    }
+}
+
 !(async function () {
     if (!localStorage.getItem("DLSF_checkupdate")) { localStorage.setItem("DLSF_checkupdate", "true") }
     document.getElementById("input-cookie-JSESSIONID").value = cookie.JSESSIONID ? cookie.JSESSIONID : ""
@@ -161,8 +82,65 @@ var targetList = JSON.parse(localStorage.getItem("DLSF_target")) || []
     document.getElementById("input-cookie-password").value = localStorage.getItem("DLSF_password") || ""
     document.getElementById("settings-checkbox-checkupdate").checked = localStorage.getItem("DLSF_checkupdate") == "true" ? true : false
     targetListRender()
-    // 如果 cookie 失效，尝试使用用户名密码登录
-    if (!await checkCookie()) { buttonSaveUser() }
+
+    // 从后端读取 runner 状态，并按需完成 localStorage -> runner.yml 的首次迁移
+    let backendRunning = false
+    try {
+        const statusRes = await api("/dlsf/runner/status")
+        if (statusRes && statusRes.state) {
+            const st = statusRes.state
+            backendRunning = !!st.running
+            const backendHasAuth = !!(st.auth && (st.auth.username || st.auth.hasPassword))
+            const backendHasCookie = !!(st.cookie && st.cookie.JSESSIONID)
+            const backendHasTargets = Array.isArray(st.targets) && st.targets.length > 0
+
+            if (!backendHasAuth && !backendHasCookie && !backendHasTargets) {
+                const creds = getCredentials()
+                const hasLocalData = !!(targetList.length > 0 || creds.username || creds.password || cookie.JSESSIONID)
+                if (hasLocalData) {
+                    await syncConfigToBackend({
+                        interval: interval,
+                        checkIfFull: checkIfFull,
+                        credentials: creds,
+                        cookie: cookie,
+                        targets: targetList
+                    })
+                }
+            } else {
+                if (st.auth && st.auth.username) {
+                    document.getElementById("input-cookie-username").value = st.auth.username
+                    localStorage.setItem("DLSF_username", st.auth.username)
+                }
+                if (st.auth && st.auth.hasPassword && !document.getElementById("input-cookie-password").value) {
+                    document.getElementById("input-cookie-password").setAttribute("placeholder", "（后端已保存密码，留空则保持不变）")
+                }
+                if (backendHasCookie) {
+                    cookie.JSESSIONID = st.cookie.JSESSIONID
+                    cookie.array = st.cookie.array || ""
+                    localStorage.setItem("DLSF_cookie", JSON.stringify(cookie))
+                    document.getElementById("input-cookie-JSESSIONID").value = cookie.JSESSIONID
+                    document.getElementById("input-cookie-array").value = cookie.array
+                    lastBackendCookieKey = `${cookie.JSESSIONID}|${cookie.array}`
+                }
+                if (backendHasTargets) {
+                    targetList = st.targets
+                    localStorage.setItem("DLSF_target", JSON.stringify(targetList))
+                    targetListRender()
+                }
+            }
+            renderBackendRunnerState(st)
+        }
+    } catch (error) {
+        console.warn("初始化读取后端状态失败：", error)
+    }
+
+    // 如果 cookie 失效且后端未在运行，尝试使用本地填写的用户名密码登录
+    if (!await checkCookie()) {
+        const creds = getCredentials()
+        if (!backendRunning && creds.username && creds.password) {
+            buttonSaveUser()
+        }
+    }
 })()
 
 
@@ -189,6 +167,8 @@ async function buttonSaveCookie() {
     cookie.JSESSIONID = document.getElementById("input-cookie-JSESSIONID").value
     cookie.array = document.getElementById("input-cookie-array").value
     localStorage.setItem("DLSF_cookie", JSON.stringify(cookie))
+    lastBackendCookieKey = `${cookie.JSESSIONID}|${cookie.array}`
+    await syncConfigToBackend({ cookie: cookie })
     if (await checkCookie()) { showMessage("Token 检查通过") } else { showMessage("Token 验证失败，请检查填写是否有误") }
 }
 
@@ -196,32 +176,39 @@ async function checkCookie() {
     document.getElementById("checker-status").children[0].style["background"] = "lightgoldenrodyellow"
     document.getElementById("checker-status").children[1].innerHTML = "正在检查..."
     document.getElementById("checker-raw-text").innerHTML = "..."
-    const result = await api("/studentui/initstudinfo")
-    if (result.success) {
-        document.getElementById("checker-status").children[0].style["background"] = "lightgreen"
-        document.getElementById("checker-status").children[1].innerHTML = "Token 检查通过"
-        document.getElementById("checker-raw-text").innerHTML = JSON.stringify(result, null, 2).replace(/ /g, "&nbsp;").replace(/\n/g, "<br>")
-        studentId = result.studBasis.basisNo
-        return true
-    } else {
-        document.getElementById("checker-status").children[0].style["background"] = "lightcoral"
-        document.getElementById("checker-status").children[1].innerHTML = "Token 验证失败，请检查填写是否有误"
-        document.getElementById("checker-raw-text").innerHTML = "(╯‵□′)╯︵┻━┻"
-        return false
+    try {
+        const result = await api("/studentui/initstudinfo")
+        if (result && result.success) {
+            document.getElementById("checker-status").children[0].style["background"] = "lightgreen"
+            document.getElementById("checker-status").children[1].innerHTML = "Token 检查通过"
+            document.getElementById("checker-raw-text").innerHTML = JSON.stringify(result, null, 2).replace(/ /g, "&nbsp;").replace(/\n/g, "<br>")
+            studentId = result.studBasis.basisNo
+            return true
+        }
+    } catch (error) {
+        // handled below
     }
+    document.getElementById("checker-status").children[0].style["background"] = "lightcoral"
+    document.getElementById("checker-status").children[1].innerHTML = "Token 验证失败，请检查填写是否有误"
+    document.getElementById("checker-raw-text").innerHTML = "(╯‵□′)╯︵┻━┻"
+    return false
 }
 
 
 async function buttonSaveUser() {
-    const username = document.getElementById("input-cookie-username").value
+    const username = document.getElementById("input-cookie-username").value.trim()
     const password = document.getElementById("input-cookie-password").value
     localStorage.setItem("DLSF_username", username)
-    localStorage.setItem("DLSF_password", password)
-    authCredentialsInvalid = false
-    consecutiveReloginFailures = 0
+    if (password) {
+        localStorage.setItem("DLSF_password", password)
+    }
+    await syncConfigToBackend({
+        credentials: { username: username, password: password },
+        resetAuthError: true
+    })
     const loginResult = await loginUser()
     if (loginResult.success) {
-        showMessage("自动登录成功")
+        showMessage("自动登录成功并已同步至后端")
     } else {
         showMessage(loginResult.message || "自动登录失败，请检查用户名和密码")
     }
@@ -240,7 +227,7 @@ function getCredentials() {
 async function loginUser() {
     const credentials = getCredentials()
     if (!credentials.username || !credentials.password) {
-        console.log("[自动重登录] 用户名或密码为空，跳过登录")
+        console.log("[登录] 用户名或密码为空，跳过登录")
         return { success: false, authError: true, message: "用户名或密码为空" }
     }
 
@@ -256,13 +243,16 @@ async function loginUser() {
         document.getElementById("input-cookie-array").value = result.array
         cookie.JSESSIONID = result.JSESSIONID
         cookie.array = result.array
+        lastBackendCookieKey = `${cookie.JSESSIONID}|${cookie.array}`
         localStorage.setItem("DLSF_cookie", JSON.stringify(cookie))
-        // 记录本次登录使用的凭据与登录时间，登录时间用于统计 cookie 实际存活了多久
         localStorage.setItem("DLSF_username", credentials.username)
         localStorage.setItem("DLSF_password", credentials.password)
         localStorage.setItem("DLSF_loginTime", String(Date.now()))
-        consecutiveReloginFailures = 0
-        authCredentialsInvalid = false
+        await syncConfigToBackend({
+            credentials: credentials,
+            cookie: cookie,
+            resetAuthError: true
+        })
         await checkCookie()
         return { success: true }
     } else {
@@ -274,584 +264,185 @@ async function loginUser() {
     }
 }
 
-// 判断接口返回是否代表登录状态（cookie）已经失效
-// 服务端拿不到教务系统的有效响应时（例如被重定向到登录页导致 JSON 解析失败）会返回 DLSF_SUCCESS: false
-function isSessionInvalidResult(result) {
-    return !result || result.DLSF_SUCCESS === false
-}
-
-// 探测当前 cookie 是否仍然有效，用来排除偶发的网络错误
-function probeSession() {
-    if (sessionProbePromise) {
-        return sessionProbePromise
+function renderBackendRunnerState(state) {
+    if (!state) {
+        return
     }
 
-    sessionProbePromise = (async () => {
-        try {
-            // 带上 _ 参数以免和 cookie 面板手动触发的 checkCookie 请求互相取消
-            const result = await api("/studentui/initstudinfo", { _: "probe" })
-            return !!(result && result.success)
-        } catch (error) {
-            return false
-        } finally {
-            sessionProbePromise = null
-        }
-    })()
+    isBackendRunning = !!state.running
+    const mainSwitch = document.getElementById("switch-main")
+    const statusBox = document.getElementById("switch-main-status")
+    const slider = document.getElementById("slider-main-speed")
+    const checkSwitch = document.getElementById("switch-checkiffull")
+    const lowSpeedSwitch = document.getElementById("switch-lowspeed")
 
-    return sessionProbePromise
-}
-
-// 单飞（single-flight）自动重登录：多个 worker 同时发现失效时只会真正登录一次
-function autoRelogin() {
-    if (reloginPromise) {
-        return reloginPromise
+    if (mainSwitch) {
+        mainSwitch.checked = isBackendRunning
     }
 
-    reloginPromise = (async () => {
-        try {
-            const credentials = getCredentials()
-            if (!credentials.username || !credentials.password) {
-                console.log("[自动重登录] 未填写用户名或密码，无法自动重登录")
-                return false
-            }
-
-            if (authCredentialsInvalid) {
-                console.log("[自动重登录] 用户名或密码有误，已停止自动重登录，请在 Auth 面板更新后保存")
-                return false
-            }
-
-            const cooldown = consecutiveReloginFailures === 0
-                ? RELOGIN_COOLDOWN
-                : Math.min(RELOGIN_COOLDOWN * Math.pow(2, consecutiveReloginFailures - 1), MAX_RELOGIN_COOLDOWN)
-
-            if (Date.now() - lastReloginAttempt < cooldown) {
-                console.log(`[自动重登录] 退避冷却中（当前间隔 ${Math.round(cooldown / 1000)} 秒），跳过本次重登录`)
-                return false
-            }
-
-            const loginTime = Number(localStorage.getItem("DLSF_loginTime"))
-            if (loginTime) {
-                console.log(`[自动重登录] 距上次登录约 ${Math.round((Date.now() - loginTime) / 60000)} 分钟时检测到登录失效，尝试重新登录...`)
-            } else {
-                console.log("[自动重登录] 检测到登录失效，尝试重新登录...")
-            }
-
-            lastReloginAttempt = Date.now()
-            const loginResult = await loginUser()
-            if (loginResult.success) {
-                consecutiveReloginFailures = 0
-                authCredentialsInvalid = false
-                console.log("[自动重登录] 重新登录成功")
-                showMessage("登录已失效，已自动重新登录")
-                return true
-            }
-
-            if (loginResult.authError) {
-                authCredentialsInvalid = true
-                console.log("[自动重登录] 用户名或密码错误，已停止自动重登录")
-                showMessage(loginResult.message || "用户名或密码错误，已停止自动重登录")
-                return false
-            }
-
-            consecutiveReloginFailures++
-            const nextCooldown = Math.min(
-                RELOGIN_COOLDOWN * Math.pow(2, consecutiveReloginFailures - 1),
-                MAX_RELOGIN_COOLDOWN
-            )
-            console.log(`[自动重登录] 临时失败（连续 ${consecutiveReloginFailures} 次），将在 ${Math.round(nextCooldown / 1000)} 秒后重试`)
-            return false
-        } finally {
-            reloginPromise = null
-        }
-    })()
-
-    return reloginPromise
-}
-
-// 请求封装：返回内容疑似登录失效时先二次确认，确认失效后自动重登录并重试原请求
-async function apiWithRelogin(target, params) {
-    let result
-    try {
-        result = await api(target, params)
-    } catch (error) {
-        result = null
-    }
-
-    if (!isSessionInvalidResult(result)) {
-        return result
-    }
-
-    // 二次确认：如果只是偶发错误、cookie 其实有效，就不要白白重登录
-    if (await probeSession()) {
-        return result
-    }
-
-    if (!await autoRelogin()) {
-        return result
-    }
-
-    try {
-        return await api(target, params)
-    } catch (error) {
-        return null
-    }
-}
-
-// 获取某门课的全部教学班信息
-async function getAccData(courseCode, requestKey = "") {
-    // 给并发请求加区分标识，避免不同 worker 互相取消请求
-    const params = { courseCode: courseCode }
-    if (requestKey) {
-        params._ = requestKey
-    }
-
-    const result = await apiWithRelogin("/selectcourse/initACC", params)
-    if (!result || !result.aaData) {
-        return null
-    }
-    return result
-}
-
-// 按选课序号查找教学班详情
-async function getAccLessonByCttId(courseCode, cttId, requestKey = cttId) {
-    const result = await getAccData(courseCode, requestKey)
-    if (!result) {
-        return null
-    }
-    return result.aaData.find(course => String(course.cttId) === String(cttId)) || null
-}
-
-// 获取当前已选课程列表
-async function getSelectedCourseList(requestKey = "") {
-    // 给并发请求加区分标识，避免不同 worker 互相取消请求
-    const params = requestKey ? { _: requestKey } : undefined
-    const result = await apiWithRelogin("/selectcourse/initSelCourses", params)
-    if (!result || !result.enrollCourses) {
-        return null
-    }
-    return result.enrollCourses
-}
-
-// 查询当前是否还选着指定教学班
-async function getSelectedCourseByCttId(cttId, requestKey = cttId) {
-    const enrollCourses = await getSelectedCourseList(requestKey)
-    if (!enrollCourses) {
-        return null
-    }
-    return enrollCourses.find(course => String(course.jxbdm) === String(cttId)) || null
-}
-
-// 调用退课接口
-async function cancelCourse(courseCode, classNo) {
-    return await api("/selectcourse/cancelSC", {
-        courseCode: courseCode,
-        classNo: classNo,
-        cancelType: 1
-    })
-}
-
-// 调用选课接口
-async function selectCourse(cttId) {
-    return await apiWithRelogin("/selectcourse/scSubmit", { cttId: cttId })
-}
-
-// 换课失败时，尝试把原来的课抢回来
-async function rollbackSwapCourse(target) {
-    if (!target.swapFromId) {
-        return { skipped: true, reason: "no swapFromId" }
-    }
-
-    const result = await selectCourse(target.swapFromId)
-    return {
-        success: await resolveSelectSuccess(result, target.swapFromId, `rollback-${target.id}-${target.swapFromId}`),
-        raw: result
-    }
-}
-
-// 判断目标教学班是否还有余量
-function hasAvailableSeat(lessonData) {
-    return Number(lessonData.maxCnt) > Number(lessonData.enrollCnt)
-}
-
-// 判断选课接口是否成功
-function isSelectSuccessResult(result) {
-    if (!result) {
-        return false
-    }
-    if (result.success === true) {
-        return true
-    }
-    if (typeof result.msg === "string" && result.msg.includes("选课成功")) {
-        return true
-    }
-    return false
-}
-
-// 判断是否是“这门课已经选了”的重复提示
-function isSelectRepeatResult(result) {
-    if (!result || typeof result.msg !== "string") {
-        return false
-    }
-    return result.msg.includes("已经选了") || result.msg.includes("不允许再次选择")
-}
-
-// 判断退课接口是否成功
-function isCancelSuccessResult(result) {
-    if (!result) {
-        return false
-    }
-    if (result.success === true) {
-        return true
-    }
-    if (typeof result.msg === "string" && (
-        result.msg.includes("退课成功") ||
-        result.msg.includes("取消成功")
-    )) {
-        return true
-    }
-    return false
-}
-
-// 对“已选”提示做二次确认，确保真的选中了目标教学班
-async function resolveSelectSuccess(result, cttId, requestKey = cttId) {
-    if (isSelectSuccessResult(result)) {
-        return true
-    }
-    if (isSelectRepeatResult(result)) {
-        const selectedCourse = await getSelectedCourseByCttId(cttId, requestKey)
-        return !!selectedCourse
-    }
-    return false
-}
-
-// 普通抢课模式下，只要同课程任意一个老师已选上，就可以视为成功
-async function resolveNormalModeSelectSuccess(result, target, requestKey = target.id) {
-    if (await resolveSelectSuccess(result, target.id, requestKey)) {
-        return true
-    }
-    if (!isSelectRepeatResult(result)) {
-        return false
-    }
-
-    const enrollCourses = await getSelectedCourseList(`normal-${requestKey}`)
-    if (!enrollCourses) {
-        return false
-    }
-
-    return enrollCourses.some(course => String(course.courseCode) === String(target.courseCode))
-}
-
-// 判断是否命中了验证码风控
-function isCaptchaResult(result) {
-    return result && result.msg == "F"
-}
-
-// 判断是否是明确失败的选课结果
-function isExplicitFailureResult(result) {
-    if (!result) {
-        return false
-    }
-    return !isSelectSuccessResult(result) && !isCaptchaResult(result)
-}
-
-// 统一渲染接口返回内容
-function setWorkerRawText(element, result) {
-    element.innerHTML = JSON.stringify(result, null, 2).replace(/ /g, "&nbsp;").replace(/\n/g, "<br>")
-    element.style["opacity"] = "1"
-}
-
-// 停止单个 worker，避免重复写同一段逻辑
-function stopWorkerByTarget(target, activeWorker) {
-    const workerItem = workers.find(worker => worker.target == target)
-    if (workerItem) {
-        clearAccurateInterval(workerItem.worker)
-    }
-    const remaining = activeWorker - 1
-    if (remaining <= 0) {
-        releaseWakeLock()
-    }
-    return remaining
-}
-
-// 目标课失败后，尽量把原来的课抢回来
-async function handleSwapRollback(target, w, r, activeWorker, pendingMessage, successMessage, failureMessage) {
-    try {
-        w.children[1].innerHTML = pendingMessage
-        const rollbackResult = await rollbackSwapCourse(target)
-        if (rollbackResult.raw) {
-            setWorkerRawText(r, rollbackResult.raw)
-        }
-
-        if (isCaptchaResult(rollbackResult.raw)) {
-            w.children[0].style["background"] = "lightcoral"
-            w.children[1].innerHTML = "回抢原课时出现验证码，本线程已停止！"
-            activeWorker = stopWorkerByTarget(target, activeWorker)
-            document.getElementById("switch-main-status").children[2].innerHTML = `脚本运行中 (${activeWorker}/${targetList.length})`
-            return { activeWorker, stopped: true }
-        }
-
-        if (rollbackResult.success) {
-            w.children[0].style["background"] = "lightsalmon"
-            w.children[1].innerHTML = successMessage
+    if (statusBox) {
+        if (isBackendRunning) {
+            statusBox.children[1].style["background"] = "lightgreen"
+            statusBox.children[2].innerHTML = `后端运行中 (${state.activeCount}/${state.totalCount})`
+        } else if (state.totalCount > 0 && state.workers && state.workers.some(w => w.status === "success" || w.status === "captcha")) {
+            statusBox.children[1].style["background"] = "lightgoldenrodyellow"
+            statusBox.children[2].innerHTML = `后端已停止（已完成/已中止）`
         } else {
-            w.children[0].style["background"] = "lightcoral"
-            w.children[1].innerHTML = failureMessage
+            statusBox.children[1].style["background"] = "lightcoral"
+            statusBox.children[2].innerHTML = "后端已停止"
         }
-        return { activeWorker, stopped: false }
-    } catch (error) {
-        console.error(error)
-        w.children[0].style["background"] = "lightcoral"
-        w.children[1].innerHTML = "尝试抢回原课时请求异常！"
-        return { activeWorker, stopped: false }
-    }
-}
-
-// 换课模式下，先退掉当前已选的旧课
-async function cancelSwapFromCourse(target) {
-    if (!target.swapFromId) {
-        return { skipped: true, reason: "no swapFromId" }
     }
 
-    const selectedCourse = await getSelectedCourseByCttId(target.swapFromId, `selected-${target.id}-${target.swapFromId}`)
-    if (!selectedCourse) {
-        return { skipped: true, reason: "old course not selected" }
+    if (slider) {
+        slider.disabled = isBackendRunning
+        if (!isBackendRunning && Number.isFinite(Number(state.interval)) && document.activeElement !== slider) {
+            const sec = Math.round(Number(state.interval) / 1000)
+            if (sec >= 1) {
+                interval = sec * 1000
+                slider.value = sec
+            }
+        }
+    }
+    if (checkSwitch) {
+        checkSwitch.disabled = isBackendRunning
+        if (typeof state.checkIfFull === "boolean") {
+            checkIfFull = state.checkIfFull
+            checkSwitch.checked = !state.checkIfFull
+        }
+    }
+    if (lowSpeedSwitch) {
+        lowSpeedSwitch.disabled = isBackendRunning
     }
 
-    const oldLessonData = await getAccLessonByCttId(target.courseCode, target.swapFromId, `swap-${target.id}-${target.swapFromId}`)
-    if (!oldLessonData) {
-        return { success: false, reason: "old lesson data not found" }
+    // 后端自动重登录后，将新 Cookie 同步回前端供 Query/Table/Arrange 使用
+    if (state.cookie && state.cookie.JSESSIONID) {
+        const key = `${state.cookie.JSESSIONID}|${state.cookie.array || ""}`
+        if (key !== lastBackendCookieKey) {
+            lastBackendCookieKey = key
+            cookie.JSESSIONID = state.cookie.JSESSIONID
+            cookie.array = state.cookie.array || ""
+            localStorage.setItem("DLSF_cookie", JSON.stringify(cookie))
+            const jInput = document.getElementById("input-cookie-JSESSIONID")
+            const aInput = document.getElementById("input-cookie-array")
+            if (jInput) jInput.value = cookie.JSESSIONID
+            if (aInput) aInput.value = cookie.array
+        }
     }
 
-    if (!oldLessonData.classNo) {
-        return { success: false, reason: "classNo missing" }
+    if (state.auth && state.auth.hasPassword) {
+        const pwdInput = document.getElementById("input-cookie-password")
+        if (pwdInput && !pwdInput.value) {
+            pwdInput.setAttribute("placeholder", "（后端已保存密码，留空则保持不变）")
+        }
     }
 
-    const result = await cancelCourse(target.courseCode, oldLessonData.classNo)
-    return {
-        success: isCancelSuccessResult(result),
-        didCancel: isCancelSuccessResult(result),
-        raw: result
+    // 复用 DOM 节点渲染 Worker 卡片，避免 WebSocket 推送导致界面闪烁
+    const parentDiv = document.getElementById("container-worker")
+    if (!parentDiv) {
+        return
     }
-}
+    const workerList = Array.isArray(state.workers) ? state.workers : []
+    const existingCards = parentDiv.querySelectorAll("[data-runner-worker-index]")
+    const existingMap = new Map()
+    existingCards.forEach(card => {
+        existingMap.set(Number(card.getAttribute("data-runner-worker-index")), card)
+    })
 
-function switchMain() {
-    let s = document.getElementById("switch-main")
-    let activeWorker = undefined
-    if (s.checked) {
-        console.log("Start!")
-        requestWakeLock()
-        targetList.forEach((target, i) => {
-            const timeoutId = setTimeout(() => {
-                if (!document.getElementById("switch-main").checked) {
-                    return
-                }
-                // 防止上一次请求还没结束时又发起新请求
-                let busy = false
-                let checkCount = 0
-                let worker = createAccurateInterval(async () => {
-                    if (!document.getElementById("switch-main").checked || busy) {
-                        return
-                    }
-                    busy = true
-                    checkCount++
-
-                    let w = document.getElementById(`worker-status-${i + 1}`)
-                    let r = document.getElementById(`worker-raw-text-${i + 1}`)
-                    let m = document.getElementById(`worker-meta-${i + 1}`)
-                    if (m) {
-                        m.innerHTML = `第 ${checkCount} 次检测 · ${new Date().toLocaleTimeString()}`
-                    }
-                    w.children[0].style["background"] = "lightgoldenrodyellow"
-                    w.children[1].innerHTML = `正在发送请求`
-                    r.style["opacity"] = "0.3"
-
-                    try {
-                        let lessonData = await getAccLessonByCttId(target.courseCode, target.id, `target-${target.id}`)
-                        if (!lessonData) {
-                            w.children[0].style["background"] = "lightgray"
-                            w.children[1].innerHTML = "课程信息获取失败，即将重试..."
-                            return
-                        }
-
-                        if (checkIfFull && !hasAvailableSeat(lessonData)) {
-                            r.innerHTML = `最大：${lessonData.maxCnt}<br>已录：${lessonData.enrollCnt}<br>申请：${lessonData.applyCnt}`
-                            r.style["opacity"] = "1"
-                            w.children[0].style["background"] = "lightgray"
-                            w.children[1].innerHTML = "课程人数已满，即将重试..."
-                            return
-                        }
-
-                        // 有换课来源时，先退掉旧老师的课
-                        let didCancelOldCourse = false
-                        if (target.swapFromId) {
-                            w.children[1].innerHTML = "发现目标课有余量，正在检查旧课..."
-                            const cancelResult = await cancelSwapFromCourse(target)
-
-                            if (cancelResult.raw) {
-                                setWorkerRawText(r, cancelResult.raw)
-                            }
-
-                            if (cancelResult.success === false) {
-                                w.children[0].style["background"] = "lightgray"
-                                w.children[1].innerHTML = "退课失败，即将重试..."
-                                return
-                            }
-
-                            didCancelOldCourse = !!cancelResult.didCancel
-
-                            if (cancelResult.skipped && cancelResult.reason == "old course not selected") {
-                                w.children[1].innerHTML = "旧课已不存在，直接尝试选择新老师..."
-                            } else if (!cancelResult.skipped) {
-                                w.children[1].innerHTML = "旧课退课成功，正在选择新老师..."
-                            }
-                        }
-
-                        let selectResult
-                        try {
-                            selectResult = await selectCourse(target.id)
-                        } catch (error) {
-                            // 退课成功后如果请求异常，也要尝试把原课抢回来
-                            if (didCancelOldCourse) {
-                                const rollbackState = await handleSwapRollback(
-                                    target,
-                                    w,
-                                    r,
-                                    activeWorker,
-                                    "目标课请求异常，正在尝试抢回原课...",
-                                    "目标课请求异常，已成功抢回原课，稍后继续重试...",
-                                    "目标课请求异常，原课回抢也失败了！"
-                                )
-                                activeWorker = rollbackState.activeWorker
-                                if (rollbackState.stopped) {
-                                    return
-                                }
-                            } else {
-                                throw error
-                            }
-                            return
-                        }
-
-                        setWorkerRawText(r, selectResult)
-
-                        if (isCaptchaResult(selectResult)) {
-                            // 已经退过旧课时，先尝试把原课抢回来再停掉线程
-                            if (didCancelOldCourse) {
-                                const rollbackState = await handleSwapRollback(
-                                    target,
-                                    w,
-                                    r,
-                                    activeWorker,
-                                    "目标课触发验证码，正在尝试抢回原课...",
-                                    "目标课触发验证码，已成功抢回原课，本线程已停止！",
-                                    "目标课触发验证码，原课回抢失败，本线程已停止！"
-                                )
-                                activeWorker = rollbackState.activeWorker
-                                if (!rollbackState.stopped) {
-                                    activeWorker = stopWorkerByTarget(target, activeWorker)
-                                    document.getElementById("switch-main-status").children[2].innerHTML = `脚本运行中 (${activeWorker}/${targetList.length})`
-                                }
-                            } else {
-                                w.children[0].style["background"] = "lightcoral"
-                                w.children[1].innerHTML = `出现验证码，请降低请求速度，本线程已停止！`
-                                activeWorker = stopWorkerByTarget(target, activeWorker)
-                                document.getElementById("switch-main-status").children[2].innerHTML = `脚本运行中 (${activeWorker}/${targetList.length})`
-                            }
-                        } else if (
-                            target.swapFromId
-                                ? await resolveSelectSuccess(selectResult, target.id, `verify-${target.id}`)
-                                : await resolveNormalModeSelectSuccess(selectResult, target, `verify-${target.id}`)
-                        ) {
-                            w.children[0].style["background"] = "lightgreen"
-                            w.children[1].innerHTML = target.swapFromId ? `换课成功！` : `抢课成功！`
-                            activeWorker = stopWorkerByTarget(target, activeWorker)
-                            document.getElementById("switch-main-status").children[2].innerHTML = `脚本运行中 (${activeWorker}/${targetList.length})`
-                        } else {
-                            // 只有明确退过旧课且新课明确失败时，才尝试回抢原课
-                            if (didCancelOldCourse && isExplicitFailureResult(selectResult)) {
-                                const rollbackState = await handleSwapRollback(
-                                    target,
-                                    w,
-                                    r,
-                                    activeWorker,
-                                    "目标课未抢到，正在尝试抢回原课...",
-                                    "目标课未抢到，已成功抢回原课，稍后继续重试...",
-                                    "目标课未抢到，原课回抢也失败了！"
-                                )
-                                activeWorker = rollbackState.activeWorker
-                                if (rollbackState.stopped) {
-                                    return
-                                }
-                            } else {
-                                w.children[0].style["background"] = "lightgray"
-                                w.children[1].innerHTML = `抢课失败，即将重试...`
-                            }
-                        }
-                    } catch (error) {
-                        console.error(error)
-                        w.children[0].style["background"] = "lightgray"
-                        w.children[1].innerHTML = "请求异常，即将重试..."
-                    } finally {
-                        busy = false
-                    }
-                }, interval)
-                workers.push({ "target": target, "worker": worker })
-
-                let newParagraph = document.createElement('mdui-card')
-                newParagraph.variant = "elevated"
-                newParagraph.classList.add("grid-card")
-                newParagraph.innerHTML = `
+    const activeIndexes = new Set()
+    workerList.forEach(w => {
+        activeIndexes.add(w.index)
+        let card = existingMap.get(w.index)
+        if (!card) {
+            card = document.createElement("mdui-card")
+            card.variant = "elevated"
+            card.classList.add("grid-card")
+            card.setAttribute("data-runner-worker-index", String(w.index))
+            card.innerHTML = `
                 <div style="display: flex;align-items: center;margin-bottom: 1rem;">
                     <mdui-icon name="smart_toy--outlined"
                         style="font-size: 2rem;margin-right: 1rem;"></mdui-icon>
-                    <div style="font-size: x-large;font-weight: bold;">Worker #${i + 1}</div>
+                    <div style="font-size: x-large;font-weight: bold;">Worker #${w.index}</div>
                 </div>
 
-                <div style="margin-bottom: 0.5rem;opacity: 0.75;">@ ${target.id} ${target.name} ${target.teacher}</div>
-                <div id="worker-meta-${i + 1}" style="margin-bottom: 0.75rem;opacity: 0.5;font-size: small;">等待首次检测...</div>
+                <div class="worker-title" style="margin-bottom: 0.5rem;opacity: 0.75;"></div>
+                <div class="worker-meta" style="margin-bottom: 0.75rem;opacity: 0.5;font-size: small;"></div>
 
-                <div id="worker-status-${i + 1}" style="display: flex;align-items: center;margin-bottom: 1rem;opacity: 0.75;">
-                    <mdui-badge style="background-color: lightgoldenrodyellow;"></mdui-badge>
+                <div class="worker-status" style="display: flex;align-items: center;margin-bottom: 1rem;opacity: 0.75;">
+                    <mdui-badge></mdui-badge>
                     &nbsp;
-                    <div>
-                        即将开始抢课任务...
-                    </div>
+                    <div class="worker-message"></div>
                 </div>
 
                 <mdui-card variant="filled" style="width: 100%;height: auto;padding: 1rem;">
-                    <code id="worker-raw-text-${i + 1}" style="background: 0 0;">...</code>
+                    <code class="worker-raw-text" style="background: 0 0;white-space: pre-wrap;word-break: break-all;"></code>
                 </mdui-card>
-                `
-                let parentDiv = document.getElementById('container-worker')
-                parentDiv.appendChild(newParagraph)
-            }, 50 * i)
-            startTimeouts.push(timeoutId)
-        })
-        document.getElementById("switch-main-status").children[1].style["background"] = "lightgreen"
-        activeWorker = targetList.length
-        document.getElementById("switch-main-status").children[2].innerHTML = `脚本运行中 (${activeWorker}/${targetList.length})`
-        document.getElementById("slider-main-speed").disabled = true
-        document.getElementById("switch-checkiffull").disabled = true
-        document.getElementById("switch-lowspeed").disabled = true
-    } else {
-        console.log("Stop!")
-        releaseWakeLock()
-        startTimeouts.forEach(timeoutId => {
-            clearTimeout(timeoutId)
-        })
-        startTimeouts = []
-        workers.forEach(worker => {
-            clearAccurateInterval(worker.worker)
-        })
-        workers = []
-        let parentDiv = document.getElementById('container-worker')
-        for (var i = parentDiv.children.length - 1; i > 1; i--) {
-            parentDiv.removeChild(parentDiv.children[i])
+            `
+            parentDiv.appendChild(card)
         }
-        document.getElementById("switch-main-status").children[1].style["background"] = "lightcoral"
-        document.getElementById("switch-main-status").children[2].innerHTML = "脚本已停止"
-        document.getElementById("slider-main-speed").disabled = false
-        document.getElementById("switch-checkiffull").disabled = false
-        document.getElementById("switch-lowspeed").disabled = false
+
+        const titleEl = card.querySelector(".worker-title")
+        const metaEl = card.querySelector(".worker-meta")
+        const badgeEl = card.querySelector("mdui-badge")
+        const msgEl = card.querySelector(".worker-message")
+        const rawEl = card.querySelector(".worker-raw-text")
+
+        const swapTag = w.target && w.target.swapFromId ? `（换自 @${w.target.swapFromId}）` : ""
+        titleEl.textContent = `@ ${w.target.id} ${w.target.name || ""} ${w.target.teacher || ""}${swapTag}`.trim()
+        if (w.checkCount > 0 && w.lastCheckAt) {
+            metaEl.textContent = `第 ${w.checkCount} 次检测 · ${new Date(w.lastCheckAt).toLocaleTimeString()}`
+        } else {
+            metaEl.textContent = "等待首次检测..."
+        }
+        badgeEl.style["background"] = w.color || "lightgray"
+        msgEl.textContent = w.message || ""
+        rawEl.textContent = w.rawText || "..."
+        rawEl.style["opacity"] = w.message === "正在发送请求" ? "0.3" : "1"
+    })
+
+    existingCards.forEach(card => {
+        const idx = Number(card.getAttribute("data-runner-worker-index"))
+        if (!activeIndexes.has(idx)) {
+            card.remove()
+        }
+    })
+}
+
+async function switchMain() {
+    const s = document.getElementById("switch-main")
+    if (s.checked) {
+        const creds = getCredentials()
+        try {
+            const res = await api("/dlsf/runner/start", {
+                targets: targetList,
+                interval: interval,
+                checkIfFull: checkIfFull,
+                credentials: creds,
+                cookie: cookie
+            })
+            if (res && res.state) {
+                renderBackendRunnerState(res.state)
+            }
+            if (!res || !res.DLSF_SUCCESS) {
+                s.checked = false
+                showMessage((res && res.message) || "后端任务启动失败")
+            } else {
+                showMessage("后端任务已启动，可安全关闭浏览器页面")
+            }
+        } catch (error) {
+            s.checked = false
+            showMessage("启动后端任务失败，请检查后端连接")
+        }
+    } else {
+        try {
+            const res = await api("/dlsf/runner/stop", {})
+            if (res && res.state) {
+                renderBackendRunnerState(res.state)
+            }
+            showMessage("后端任务已停止")
+        } catch (error) {
+            s.checked = true
+            showMessage("停止后端任务失败，请检查后端连接")
+        }
     }
 }
 
@@ -1045,6 +636,7 @@ function targetRefresh(courseCode, id) {
 
 function targetSave() {
     localStorage.setItem("DLSF_target", JSON.stringify(targetList))
+    syncConfigToBackend({ targets: targetList })
 }
 
 
@@ -1054,6 +646,11 @@ function dialogTargetAddOpen() {
 
 function dialogTargetAddClose() {
     document.getElementById("dialog-target-add").open = false
+}
+
+function onSpeedSliderChange(s) {
+    interval = Number(s.value) * 1000
+    syncConfigToBackend({ interval: interval })
 }
 
 function alertSwitchCheckIfFull(s) {
@@ -1066,6 +663,7 @@ function alertSwitchCheckIfFull(s) {
             cancelText: "取消",
             onConfirm: () => {
                 checkIfFull = false
+                syncConfigToBackend({ checkIfFull: false })
             },
             onCancel: () => {
                 s.checked = false
@@ -1074,6 +672,7 @@ function alertSwitchCheckIfFull(s) {
 
     } else {
         checkIfFull = true
+        syncConfigToBackend({ checkIfFull: true })
     }
 }
 
@@ -1084,12 +683,15 @@ function switchLowSpeed(s) {
         e.setAttribute("value", "10")
         e.setAttribute("step", "5")
         e.setAttribute("min", "5")
+        interval = 10000
     } else {
         e.setAttribute("max", "15")
         e.setAttribute("value", "3")
         e.setAttribute("step", "1")
         e.setAttribute("min", "1")
+        interval = 3000
     }
+    syncConfigToBackend({ interval: interval })
 }
 
 function buttonTableUpdate() {

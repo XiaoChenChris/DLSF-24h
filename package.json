@@ -5,6 +5,8 @@
   "main": "app.js",
   "scripts": {
     "start": "node --openssl-config=./openssl.cnf app.js",
+    "headless": "node --openssl-config=./openssl.cnf app.js --no-browser",
+    "headless:start": "node --openssl-config=./openssl.cnf app.js --no-browser --auto-start",
     "test": "node --openssl-config=./openssl.cnf login_test.js"
   },
   "bin": "app.js",

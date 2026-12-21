@@ -1,0 +1,29 @@
+# DLSF 后端独立运行配置（复制到 runner.yml 后填写，或直接在网页端配置会自动生成 runner.yml）
+# 是否在启动程序时自动开始抢课 [ true | false ]
+autoStart: false
+
+# 轮询间隔（毫秒，建议 3000-5000 以上以降低风控风险）
+interval: 3000
+
+# 是否在提交选课前先检测课程余量 [ true | false ]
+checkIfFull: true
+
+# 东华统一身份认证账号密码（用于 Cookie 失效后自动重登录）
+credentials:
+  username: ""
+  password: ""
+
+# 可选：手动填写的 Cookie（留空则自动使用上方账号密码登录）
+cookie:
+  JSESSIONID: ""
+  array: ""
+
+# 目标课程列表（swapFromId 留空为普通抢课，填写已选课程序号为换课模式）
+targets: []
+# 示例：
+# targets:
+#   - courseCode: "123456"
+#     id: "987654"
+#     swapFromId: ""
+#     name: ""
+#     teacher: ""

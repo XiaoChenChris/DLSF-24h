@@ -26,18 +26,16 @@ async function apiPing() {
 }
 
 async function api(target, params) {
-    const requestKey = target + JSON.stringify(params || null)
+    const isRunnerRoute = target.startsWith("/dlsf/runner/")
+    const requestKey = isRunnerRoute
+        ? target
+        : target + JSON.stringify(params || null)
     if (cancelTokens[requestKey]) {
         cancelTokens[requestKey]()
     }
 
     let source = axios.CancelToken.source()
     cancelTokens[requestKey] = source.cancel
-    const queryParams = params
-        ? { ...params, j: cookie.JSESSIONID, a: cookie.array }
-        : { j: cookie.JSESSIONID, a: cookie.array }
-
-    let queryString = Object.keys(queryParams).map(key => key + '=' + encodeURIComponent(queryParams[key])).join('&')
 
     const baseURL = window.location.origin + "/api"
 
@@ -51,14 +49,30 @@ async function api(target, params) {
         "/StudentCourseTable/getData": "GET",
         "/dlsf/version": "GET",
         "/PublicQuery/getSelectCourseTermList": "GET",
-        "/selectcourse/initSelCourses": "GET"
+        "/selectcourse/initSelCourses": "GET",
+        "/dlsf/runner/status": "GET",
+        "/dlsf/runner/config": "POST",
+        "/dlsf/runner/start": "POST",
+        "/dlsf/runner/stop": "POST"
     }
 
+    const method = methodMap[target]
     let config = {
-        method: methodMap[target],
-        url: baseURL + target + "?" + queryString,
+        method: method,
+        url: baseURL + target,
         timeout: target === "/dlsf/loginGetToken" ? 30000 : 20000,
         cancelToken: source.token
+    }
+
+    if (isRunnerRoute && method === "POST") {
+        config.data = params || {}
+        config.headers = { "Content-Type": "application/json" }
+    } else if (!isRunnerRoute) {
+        const queryParams = params
+            ? { ...params, j: cookie.JSESSIONID, a: cookie.array }
+            : { j: cookie.JSESSIONID, a: cookie.array }
+        const queryString = Object.keys(queryParams).map(key => key + '=' + encodeURIComponent(queryParams[key])).join('&')
+        config.url = baseURL + target + "?" + queryString
     }
 
     return new Promise((resolve, reject) => {

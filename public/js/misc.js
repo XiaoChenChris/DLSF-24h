@@ -83,6 +83,8 @@ function connectWebSocket() {
             const data = JSON.parse(event.data)
             if (data.type == "workwechat-verify") {
                 dialogWorkWechatVerifyOpen()
+            } else if (data.type == "runner-state" && typeof renderBackendRunnerState === "function") {
+                renderBackendRunnerState(data.data)
             }
         } catch (error) {
             console.warn('WebSocket 消息解析失败', error)

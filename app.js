@@ -5,8 +5,8 @@ const log4js = require('log4js')
 const yaml = require('yaml')
 const fs = require('fs')
 const WebSocket = require('ws')
-const axios = require('axios')
-const forge = require('node-forge')
+const { createDhuClient } = require('./dhu-client')
+const { createRunner } = require('./runner')
 
 console.log(`
 ██████╗ ██╗     ███████╗    ███████╗██╗   ██╗ ██████╗██╗  ██╗███████╗██████╗ 
@@ -53,49 +53,25 @@ const app = express()
 const safeMode = config.safe_mode
 const port = config.port
 const requestTimeoutMs = Number(config.request_timeout_ms) || 15000
+const noBrowserArg = process.argv.includes('--no-browser')
+const autoStartArg = process.argv.includes('--auto-start')
 
-const JWGL_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36'
-
-async function fetchWithTimeout(url, options = {}, timeoutMs = requestTimeoutMs) {
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), timeoutMs)
-    try {
-        return await fetch(url, { ...options, signal: controller.signal })
-    } finally {
-        clearTimeout(timer)
+const dhuClient = createDhuClient({ logger, requestTimeoutMs })
+const runner = createRunner({
+    dhuClient,
+    logger,
+    configPath: './runner.yml',
+    onStateChange: (state) => {
+        wsBroadcast(JSON.stringify({ type: 'runner-state', data: state }))
     }
-}
+})
 
-function buildJwglHeaders(req, extraHeaders = {}) {
+app.use(express.json())
+
+function getQueryCookie(req) {
     return {
-        'Cookie': `JSESSIONID=${req.query.j};newjwgl=${req.query.a};`,
-        'User-Agent': JWGL_USER_AGENT,
-        'Host': 'jwgl.dhu.edu.cn',
-        ...extraHeaders
-    }
-}
-
-async function proxyJwglJson(res, url, routeLabel, fetchOptions, okLogMeta) {
-    try {
-        const response = await fetchWithTimeout(url, fetchOptions)
-        const result = await response.text()
-        try {
-            const j = JSON.parse(result)
-            if (okLogMeta) {
-                logger.info(`API OK ${routeLabel}`, okLogMeta)
-            } else {
-                logger.info(`API OK ${routeLabel}`)
-            }
-            res.json(j)
-        } catch (error) {
-            logger.error(`${routeLabel} 解析 JSON 失败：`)
-            console.log(error)
-            res.json({ "DLSF_SUCCESS": false })
-        }
-    } catch (error) {
-        logger.error(`${routeLabel} 请求失败：`)
-        console.log(error)
-        res.json({ "DLSF_SUCCESS": false })
+        JSESSIONID: req.query.j || '',
+        array: req.query.a || ''
     }
 }
 
@@ -130,227 +106,69 @@ app.get('/api/dlsf/ping', (req, res) => {
     res.json({ "DLSF_SUCCESS": true, "time": Date.now() })
 })
 
-app.get('/api/studentui/initstudinfo', (req, res) => {
-    proxyJwglJson(
-        res,
-        "https://jwgl.dhu.edu.cn/dhu/studentui/initstudinfo",
-        "/api/studentui/initstudinfo",
-        { method: 'POST', headers: buildJwglHeaders(req) }
-    )
+app.get('/api/dlsf/runner/status', (req, res) => {
+    res.json({ "DLSF_SUCCESS": true, "state": runner.getPublicState() })
 })
 
-app.get('/api/selectcourse/initACC', (req, res) => {
-    proxyJwglJson(
-        res,
-        "https://jwgl.dhu.edu.cn/dhu/selectcourse/initACC?courseCode=" + req.query.courseCode,
-        "/api/selectcourse/initACC",
-        { method: 'POST', headers: buildJwglHeaders(req) },
-        { "courseCode": req.query.courseCode }
-    )
+app.post('/api/dlsf/runner/config', (req, res) => {
+    const state = runner.updateConfig(req.body || {})
+    res.json({ "DLSF_SUCCESS": true, "state": state })
 })
 
-app.post('/api/selectcourse/scSubmit', (req, res) => {
-    proxyJwglJson(
-        res,
-        "https://jwgl.dhu.edu.cn/dhu/selectcourse/scSubmit?cttId=" + req.query.cttId,
-        "/api/selectcourse/scSubmit",
-        { method: 'POST', headers: buildJwglHeaders(req) },
-        { "cttId": req.query.cttId }
-    )
+app.post('/api/dlsf/runner/start', async (req, res) => {
+    const result = await runner.start(req.body || {})
+    res.json({ "DLSF_SUCCESS": result.ok, "message": result.message, "state": runner.getPublicState() })
+})
+
+app.post('/api/dlsf/runner/stop', (req, res) => {
+    const state = runner.stop()
+    res.json({ "DLSF_SUCCESS": true, "state": state })
+})
+
+app.get('/api/studentui/initstudinfo', async (req, res) => {
+    res.json(await dhuClient.initStudInfo(getQueryCookie(req)))
+})
+
+app.get('/api/selectcourse/initACC', async (req, res) => {
+    res.json(await dhuClient.initACC(getQueryCookie(req), req.query.courseCode))
+})
+
+app.post('/api/selectcourse/scSubmit', async (req, res) => {
+    res.json(await dhuClient.scSubmit(getQueryCookie(req), req.query.cttId))
 })
 
 //退课接口
-app.post('/api/selectcourse/cancelSC', (req, res) => {
-    const body = new URLSearchParams({
+app.post('/api/selectcourse/cancelSC', async (req, res) => {
+    res.json(await dhuClient.cancelSC(getQueryCookie(req), {
         courseCode: req.query.courseCode,
         classNo: req.query.classNo,
         cancelType: req.query.cancelType || "1"
-    }).toString()
-
-    proxyJwglJson(
-        res,
-        "https://jwgl.dhu.edu.cn/dhu/selectcourse/cancelSC",
-        "/api/selectcourse/cancelSC",
-        {
-            method: 'POST',
-            headers: buildJwglHeaders(req, {
-                'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
-                'X-Requested-With': 'XMLHttpRequest',
-                'Origin': 'https://jwgl.dhu.edu.cn',
-                'Referer': 'https://jwgl.dhu.edu.cn/dhu/selectcourse/toSSC'
-            }),
-            body: body
-        },
-        {
-            "courseCode": req.query.courseCode,
-            "classNo": req.query.classNo
-        }
-    )
+    }))
 })
 
-app.get('/api/common/semesterSS', (req, res) => {
-    proxyJwglJson(
-        res,
-        "https://jwgl.dhu.edu.cn/dhu/common/semesterSS?ordered=true&sortType=desc",
-        "/api/common/semesterSS",
-        { method: 'POST', headers: buildJwglHeaders(req) }
-    )
+app.get('/api/common/semesterSS', async (req, res) => {
+    res.json(await dhuClient.semesterSS(getQueryCookie(req)))
 })
 
-app.get('/api/StudentCourseTable/getData', (req, res) => {
-    proxyJwglJson(
-        res,
-        `https://jwgl.dhu.edu.cn/dhu/StudentCourseTable/getData?studentCode=${req.query.studentCode}&yearTermId=${req.query.yearTermId}&yearTermName=${req.query.yearTermName}`,
-        "/api/StudentCourseTable/getData",
-        { method: 'POST', headers: buildJwglHeaders(req) },
-        { "studentCode": req.query.studentCode, "yearTermId": req.query.yearTermId, "yearTermName": req.query.yearTermName }
-    )
+app.get('/api/StudentCourseTable/getData', async (req, res) => {
+    res.json(await dhuClient.getCourseTable(getQueryCookie(req), {
+        studentCode: req.query.studentCode,
+        yearTermId: req.query.yearTermId,
+        yearTermName: req.query.yearTermName
+    }))
 })
 
-app.get('/api/PublicQuery/getSelectCourseTermList', (req, res) => {
-    proxyJwglJson(
-        res,
-        `https://jwgl.dhu.edu.cn/dhu/PublicQuery/getSelectCourseTermList?termId=${req.query.termId}&iDisplayStart=${0}&iDisplayLength=${10000}`,
-        "/api/PublicQuery/getSelectCourseTermList",
-        { method: 'POST', headers: buildJwglHeaders(req) },
-        { "termId": req.query.termId }
-    )
+app.get('/api/PublicQuery/getSelectCourseTermList', async (req, res) => {
+    res.json(await dhuClient.getSelectCourseTermList(getQueryCookie(req), req.query.termId))
 })
 
-app.get('/api/selectcourse/initSelCourses', (req, res) => {
-    proxyJwglJson(
-        res,
-        `https://jwgl.dhu.edu.cn/dhu/selectcourse/initSelCourses`,
-        "/api/selectcourse/initSelCourses",
-        { method: 'POST', headers: buildJwglHeaders(req) }
-    )
+app.get('/api/selectcourse/initSelCourses', async (req, res) => {
+    res.json(await dhuClient.initSelCourses(getQueryCookie(req)))
 })
 
 app.get('/api/dlsf/loginGetToken', async (req, res) => {
-    const username = typeof req.query.username === 'string' ? req.query.username.trim() : ''
-    const password = typeof req.query.password === 'string' ? req.query.password : ''
-
-    if (!username || !password) {
-        res.json({ "DLSF_SUCCESS": false, "authError": true, "message": "用户名或密码为空" })
-        return
-    }
-
-    try {
-        // STEP 1
-        logger.debug("CAS STEP 1")
-        const casApp = "gateway"
-        const ts1 = Date.now()
-        logger.debug(`GET Policy PROCESS: https://cas.dhu.edu.cn/esc-sso/authn/policy?_=${ts1}&app=${casApp}`)
-        const policyResp = await axios.get(`https://cas.dhu.edu.cn/esc-sso/authn/policy?_=${ts1}&app=${casApp}`, {
-            timeout: requestTimeoutMs
-        })
-        const policy = policyResp.data
-        const param = policy && policy.data && policy.data.param
-        if (!param || !param.publicKey || !param.publicKeyId) {
-            logger.error("GET Policy 响应缺少公钥参数")
-            res.json({ "DLSF_SUCCESS": false, "authError": false, "message": "CAS 登录响应异常，稍后重试" })
-            return
-        }
-        logger.info(`GET Policy OK`)
-        const { publicKey, publicKeyId } = param
-        logger.debug(`Public Key: ${publicKey}`)
-        logger.debug(`Public Key ID: ${publicKeyId}`)
-
-        // STEP 2
-        logger.debug("CAS STEP 2")
-        const pem = `-----BEGIN PUBLIC KEY-----\n${publicKey.match(/.{1,64}/g).join('\n')}\n-----END PUBLIC KEY-----`
-        logger.debug(`PEM:\n`, pem)
-        const pubKey = forge.pki.publicKeyFromPem(pem)
-        const encryptedBytes = pubKey.encrypt(password, 'RSAES-PKCS1-V1_5')
-        const encryptedBase64 = forge.util.encode64(encryptedBytes)
-        logger.info("Encrypted Password: ", encryptedBase64)
-
-        // STEP 3
-        logger.debug("CAS STEP 3")
-        const ts2 = Date.now()
-        const data = {
-            "authType": "webLocalAuth",
-            "dataField": {
-                "username": username,
-                "password": encryptedBase64,
-                "publicKeyId": publicKeyId
-            },
-            "extendField": {
-                "app": casApp
-            }
-        }
-        const loginResp = await axios.post(`https://cas.dhu.edu.cn/esc-sso/authn/login?_=${ts2}`, data, {
-            timeout: requestTimeoutMs
-        })
-        const result = loginResp.data
-        logger.info(`POST Login Result: `, result)
-
-        if (result && result.code == "IAM031006") {
-            logger.error("Wrong Username or Password")
-            res.json({ "DLSF_SUCCESS": false, "authError": true, "message": "用户名或密码错误" })
-            return
-        }
-
-        let cookieHeader = ''
-        if (Array.isArray(loginResp.headers['set-cookie'])) {
-            cookieHeader = loginResp.headers['set-cookie']
-                .map(cookie => cookie.split(';')[0])
-                .join('; ')
-        }
-        logger.debug(`Cookies: ${cookieHeader}`)
-
-        // STEP 4
-        const casResp = await axios.get('https://cas.dhu.edu.cn/esc-sso/login', {
-            maxRedirects: 0,
-            validateStatus: () => true,
-            timeout: requestTimeoutMs,
-            params: {
-                'service': 'https://jwgl.dhu.edu.cn/dhu/casLogin'
-            },
-            headers: {
-                'Cookie': cookieHeader
-            }
-        })
-
-        const ticketLocation = casResp.headers && casResp.headers.location
-        if (!ticketLocation) {
-            logger.error("CAS 未返回重定向 Ticket")
-            res.json({ "DLSF_SUCCESS": false, "authError": false, "message": "自动登陆失败，请手动填写 Cookie。" })
-            return
-        }
-        logger.debug(`Ticket: ${ticketLocation}`)
-
-        // STEP 5
-        const finalResp = await axios.get(ticketLocation, {
-            maxRedirects: 0,
-            validateStatus: () => true,
-            timeout: requestTimeoutMs
-        })
-        const setCookie = finalResp.headers && finalResp.headers['set-cookie']
-        logger.debug(`Final Cookies: ${setCookie}`)
-
-        if (Array.isArray(setCookie)) {
-            const jsessionMatch = setCookie.map(c => c.match(/JSESSIONID=([^;]+)/)).find(Boolean)
-            const newjwglMatch = setCookie.map(c => c.match(/newjwgl=([^;]+)/)).find(Boolean)
-            if (jsessionMatch && newjwglMatch) {
-                const JSESSIONID = jsessionMatch[1]
-                const array = newjwglMatch[1]
-                logger.debug(`JSESSIONID: ${JSESSIONID}`)
-                logger.debug(`Array(newjwgl): ${array}`)
-                logger.info(`Login Success!`)
-                res.json({ "DLSF_SUCCESS": true, "JSESSIONID": JSESSIONID, "array": array })
-                return
-            }
-        }
-
-        logger.error("获取 JSESSIONID 或 newjwgl 失败")
-        res.json({ "DLSF_SUCCESS": false, "authError": false, "message": "自动登陆失败，请手动填写 Cookie。" })
-    } catch (error) {
-        logger.error(`CAS LOGIN ERROR: ${error && error.message ? error.message : error}`)
-        if (!res.headersSent) {
-            res.json({ "DLSF_SUCCESS": false, "authError": false, "message": "CAS 登录请求异常，稍后重试" })
-        }
-    }
+    const result = await dhuClient.loginGetToken(req.query.username, req.query.password)
+    res.json(result)
 })
 
 const git = simpleGit()
@@ -374,8 +192,20 @@ app.get("/", (req, res) => {
 
 app.use(express.static('public'))
 
-app.listen(port, () => {
+const httpServer = app.listen(port, () => {
     logger.info("DLSF 已启动：http://localhost:" + port)
+    if (runner.shouldAutoStart() || autoStartArg) {
+        logger.info("检测到自动启动配置，正在启动后端任务...")
+        runner.start().then((result) => {
+            if (result.ok) {
+                logger.info(`后端任务自动启动成功：${result.message}`)
+            } else {
+                logger.warn(`后端任务未能自动启动：${result.message}`)
+            }
+        }).catch((err) => {
+            logger.error("后端任务自动启动异常：", err)
+        })
+    }
 })
 
 
@@ -422,6 +252,7 @@ wss.on('connection', (ws) => {
     ws.isAlive = true
     wsClients.add(ws)
     ws.send(JSON.stringify({ "type": "dlsf-ws-ready" }))
+    ws.send(JSON.stringify({ "type": "runner-state", "data": runner.getPublicState() }))
 
     ws.on('pong', () => {
         ws.isAlive = true
@@ -462,7 +293,27 @@ function wsBroadcast(message) {
 
 
 
-if (config.auto_satart_browser == true && process.env.DLSF_NO_BROWSER !== '1') {
+let isShuttingDown = false
+function handleGracefulShutdown(signal) {
+    if (isShuttingDown) {
+        return
+    }
+    isShuttingDown = true
+    logger.info(`收到 ${signal}，正在优雅关闭服务...`)
+    runner.shutdown()
+    clearInterval(wsHeartbeatTimer)
+    wss.close(() => {
+        httpServer.close(() => {
+            process.exit(0)
+        })
+    })
+    setTimeout(() => process.exit(0), 2000).unref()
+}
+
+process.on('SIGINT', () => handleGracefulShutdown('SIGINT'))
+process.on('SIGTERM', () => handleGracefulShutdown('SIGTERM'))
+
+if (config.auto_satart_browser == true && process.env.DLSF_NO_BROWSER !== '1' && !noBrowserArg) {
     import("open").then((open) => {
         logger.info("正在启动浏览器...")
         return open.default('http://localhost:' + port)

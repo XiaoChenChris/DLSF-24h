@@ -60,7 +60,7 @@
     <div style="display: flex;align-items: center;">
       <div style="white-space: nowrap;">间隔调节</div>
       <mdui-slider id="slider-main-speed" tickmarks value="3" step="1" min="1" max="15"
-        oninput="interval=this.value*1000"></mdui-slider>
+        oninput="interval=this.value*1000" onchange="onSpeedSliderChange(this)"></mdui-slider>
       <script>
         const slider = document.getElementById("slider-main-speed")
         slider.labelFormatter = (value) => `${value} 秒`
@@ -91,14 +91,14 @@
       <mdui-icon name="terminal" style="font-size: 2rem;margin-right: 1rem;"></mdui-icon>
       <div style="font-size: x-large;font-weight: bold;">Console</div>
     </div>
-    <div style="margin-bottom: 1rem;opacity: 0.75;">确认目标课程与 Token 正确后，用下面的按钮切换抢课脚本开关。</div>
+    <div style="margin-bottom: 1rem;opacity: 0.75;">确认目标课程与 Token 正确后，用下面的按钮控制后端任务开关。任务在后端独立运行，开启后可安全关闭浏览器页面。</div>
 
     <div id="switch-main-status" style="display: flex;align-items: center;opacity: 0.75;">
       <mdui-switch id="switch-main" onchange="switchMain()"></mdui-switch>
       &nbsp;&nbsp;&nbsp;
       <mdui-badge style="background-color: lightcoral;"></mdui-badge>
       &nbsp;
-      <div>脚本已停止</div>
+      <div>后端已停止</div>
     </div>
   </mdui-card>
 
